@@ -1,0 +1,19 @@
+displayName: Edge-Guard Counter-AI & Scanner Trap
+type: middleware
+import: github.com/SPERIXLABS/edge-guard-traefik
+basePkg: edge_guard_traefik
+compatibility: ">= 2.11.0"
+summary: Counter-AI behavioral middleware (0 FP on 20-check benign/SDK suite), IPv6 /64 recon correlation, and interactive MCP/GraphQL canary deception.
+testData:
+  enabled: true
+  mode: behavioral
+  blockStatusCode: 403
+  decoyMode: builtin
+  banThresholdScore: 100
+  windowSeconds: 120
+  banDurationSeconds: 3600
+  oodaBurst4xxCount: 12
+  oodaBurstWindowSeconds: 25
+  oodaBurstScoreBonus: 45
+  maxTrackedBuckets: 16384
+  logTraps: false # silenced for catalog smoke test (default: true)
