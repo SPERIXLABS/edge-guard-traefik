@@ -1,0 +1,20 @@
+http:
+  middlewares:
+    edge-guard:
+      plugin:
+        edgeguard:
+          enabled: true
+          mode: behavioral
+          blockStatusCode: 403
+          decoyMode: builtin
+          injectOpenAPICanaries: true
+          inspectBodyMaxBytes: 8192
+          banThresholdScore: 100
+          windowSeconds: 120
+          banDurationSeconds: 3600
+          oodaBurst4xxCount: 12
+          oodaBurstWindowSeconds: 25
+          oodaBurstScoreBonus: 45
+          maxTrackedBuckets: 16384
+          logTraps: true
+          logFormat: json

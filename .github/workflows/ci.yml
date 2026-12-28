@@ -13,6 +13,7 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         go-version: ["1.21", "1.23"]
     steps:
@@ -25,8 +26,8 @@ jobs:
           test -z "$(gofmt -l .)"
       - name: Run go vet
         run: go vet ./...
-      - name: Run unit, concurrency race, and 7-agent benchmark parity tests
-        run: go test -v -race ./...
+      - name: Run unit, concurrency race, red-team evasion, and 12-agent benchmark tests
+        run: go test -v -race -count=1 ./...
       - name: Verify Traefik Plugin Catalog manifest (.traefik.yml)
         run: |
           test -f .traefik.yml

@@ -5,16 +5,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,7 +34,12 @@ const (
 	decoyProxy   = "proxy"
 	decoyBlock   = "block"
 
-	numShards = 16
+	logFormatText = "text"
+	logFormatJSON = "json"
+
+	numShards             = 16
+	maxInspectBodyCap     = 65536
+	maxOpenAPIBufferBytes = 2 << 20 // 2 MiB safety cap for dynamic OpenAPI canary injection
 )
 
 // Config defines the user-configurable middleware parameters in Traefik dynamic configuration.
@@ -38,9 +47,12 @@ type Config struct {
 	Enabled                bool     `json:"enabled" yaml:"enabled" toml:"enabled" mapstructure:"enabled"`
 	Mode                   string   `json:"mode,omitempty" yaml:"mode,omitempty" toml:"mode,omitempty" mapstructure:"mode"`
 	BlockStatusCode        int      `json:"blockStatusCode,omitempty" yaml:"blockStatusCode,omitempty" toml:"blockStatusCode,omitempty" mapstructure:"blockStatusCode"`
+	RetryAfterSeconds      int      `json:"retryAfterSeconds,omitempty" yaml:"retryAfterSeconds,omitempty" toml:"retryAfterSeconds,omitempty" mapstructure:"retryAfterSeconds"`
 	DecoyMode              string   `json:"decoyMode,omitempty" yaml:"decoyMode,omitempty" toml:"decoyMode,omitempty" mapstructure:"decoyMode"`
 	DecoyUpstreamURL       string   `json:"decoyUpstreamURL,omitempty" yaml:"decoyUpstreamURL,omitempty" toml:"decoyUpstreamURL,omitempty" mapstructure:"decoyUpstreamURL"`
 	CanarySecret           string   `json:"canarySecret,omitempty" yaml:"canarySecret,omitempty" toml:"canarySecret,omitempty" mapstructure:"canarySecret"`
+	InjectOpenAPICanaries  bool     `json:"injectOpenAPICanaries" yaml:"injectOpenAPICanaries" toml:"injectOpenAPICanaries" mapstructure:"injectOpenAPICanaries"`
+	InspectBodyMaxBytes    int      `json:"inspectBodyMaxBytes,omitempty" yaml:"inspectBodyMaxBytes,omitempty" toml:"inspectBodyMaxBytes,omitempty" mapstructure:"inspectBodyMaxBytes"`
 	TrustedProxies         []string `json:"trustedProxies,omitempty" yaml:"trustedProxies,omitempty" toml:"trustedProxies,omitempty" mapstructure:"trustedProxies"`
 	AllowIPs               []string `json:"allowIPs,omitempty" yaml:"allowIPs,omitempty" toml:"allowIPs,omitempty" mapstructure:"allowIPs"`
 	JA4Header              string   `json:"ja4Header,omitempty" yaml:"ja4Header,omitempty" toml:"ja4Header,omitempty" mapstructure:"ja4Header"`
@@ -59,16 +71,20 @@ type Config struct {
 	TarpitMaxConcurrent    int      `json:"tarpitMaxConcurrent,omitempty" yaml:"tarpitMaxConcurrent,omitempty" toml:"tarpitMaxConcurrent,omitempty" mapstructure:"tarpitMaxConcurrent"`
 	FeedPath               string   `json:"feedPath,omitempty" yaml:"feedPath,omitempty" toml:"feedPath,omitempty" mapstructure:"feedPath"`
 	LogTraps               bool     `json:"logTraps" yaml:"logTraps" toml:"logTraps" mapstructure:"logTraps"`
+	LogFormat              string   `json:"logFormat,omitempty" yaml:"logFormat,omitempty" toml:"logFormat,omitempty" mapstructure:"logFormat"`
 	AlertWebhookURL        string   `json:"alertWebhookURL,omitempty" yaml:"alertWebhookURL,omitempty" toml:"alertWebhookURL,omitempty" mapstructure:"alertWebhookURL"`
 }
 
-// CreateConfig populates safe defaults derived from edge-guard v2.0.
+// CreateConfig populates safe defaults derived from edge-guard v2.1.
 func CreateConfig() *Config {
 	return &Config{
 		Enabled:                true,
 		Mode:                   modeBehavioral,
 		BlockStatusCode:        http.StatusForbidden,
+		RetryAfterSeconds:      60,
 		DecoyMode:              decoyBuiltin,
+		InjectOpenAPICanaries:  true,
+		InspectBodyMaxBytes:    8192,
 		JA4Header:              "X-JA4-Fingerprint",
 		TrustJA4Header:         false,
 		BanThresholdScore:      DefaultPolicy.BanThresholdScore,
@@ -82,6 +98,7 @@ func CreateConfig() *Config {
 		TarpitDelayMs:          0,
 		TarpitMaxConcurrent:    DefaultPolicy.TarpitMaxConcurrent,
 		LogTraps:               true,
+		LogFormat:              logFormatText,
 	}
 }
 
@@ -156,6 +173,8 @@ type EdgeGuardMiddleware struct {
 	allowNets        []*net.IPNet
 	shards           [numShards]bucketShard
 	tarpitActive     int64
+	reqSeq           uint64
+	reqPrefix        string
 	canarySecret     []byte
 	decoyUpstream    *url.URL
 	httpClient       *http.Client
@@ -187,7 +206,9 @@ func isBlockedMetadataHost(hostPort string) bool {
 		h = host
 	}
 	h = strings.TrimRight(strings.TrimPrefix(strings.TrimSuffix(h, "]"), "["), ".")
-	if h == "metadata.google.internal" || h == "metadata" || h == "169.254.169.254" || h == "fd00:ec2::254" {
+	switch h {
+	case "metadata.google.internal", "metadata.goog", "metadata.azure.com", "metadata",
+		"169.254.169.254", "fd00:ec2::254", "100.100.100.200":
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil && ip.IsLinkLocalUnicast() {
@@ -224,8 +245,26 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 	}
 	cfg.DecoyMode = dmode
 
+	lfmt := strings.ToLower(strings.TrimSpace(cfg.LogFormat))
+	if lfmt == "" {
+		lfmt = logFormatText
+	}
+	if lfmt != logFormatText && lfmt != logFormatJSON {
+		return nil, fmt.Errorf("edge-guard: unsupported logFormat %q (expected text or json)", cfg.LogFormat)
+	}
+	cfg.LogFormat = lfmt
+
 	if cfg.BlockStatusCode < 400 || cfg.BlockStatusCode > 599 {
 		cfg.BlockStatusCode = http.StatusForbidden
+	}
+	if cfg.RetryAfterSeconds <= 0 {
+		cfg.RetryAfterSeconds = 60
+	}
+	if cfg.InspectBodyMaxBytes < 0 {
+		cfg.InspectBodyMaxBytes = 0
+	}
+	if cfg.InspectBodyMaxBytes > maxInspectBodyCap {
+		cfg.InspectBodyMaxBytes = maxInspectBodyCap
 	}
 	if cfg.JA4Header == "" {
 		cfg.JA4Header = "X-JA4-Fingerprint"
@@ -400,6 +439,12 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 		}
 	}
 
+	prefixSeed := make([]byte, 4)
+	if _, rErr := rand.Read(prefixSeed); rErr != nil {
+		prefixSeed = []byte{0xe6, 0x21, 0x0a, 0x7f}
+	}
+	reqPref := "eg_" + hex.EncodeToString(prefixSeed) + "_"
+
 	noRedirectClient := &http.Client{
 		Timeout: 5 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -421,6 +466,7 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 		progUAScoreBonus: DefaultPolicy.ProgrammaticClientScoreBonus,
 		trustedNets:      trustedNets,
 		allowNets:        allowNets,
+		reqPrefix:        reqPref,
 		canarySecret:     secretBytes,
 		decoyUpstream:    decoyTarget,
 		httpClient:       noRedirectClient,
@@ -637,11 +683,7 @@ func multiFullTargetUnescape(target string) string {
 	return decP + "?" + curQ
 }
 
-func extractNormalizedTarget(req *http.Request) (rawTarget string, pathOnly string) {
-	raw := req.RequestURI
-	if raw == "" && req.URL != nil {
-		raw = req.URL.RequestURI()
-	}
+func normalizeRawURITarget(raw string) (rawTarget string, pathOnly string) {
 	trimmed := strings.TrimSpace(raw)
 	low := strings.ToLower(trimmed)
 	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
@@ -663,6 +705,15 @@ func extractNormalizedTarget(req *http.Request) (rawTarget string, pathOnly stri
 	if qIdx := strings.IndexByte(pOnly, '?'); qIdx != -1 {
 		pOnly = pOnly[:qIdx]
 	}
+	return trimmed, pOnly
+}
+
+func extractNormalizedTarget(req *http.Request) (rawTarget string, pathOnly string) {
+	raw := req.RequestURI
+	if raw == "" && req.URL != nil {
+		raw = req.URL.RequestURI()
+	}
+	trimmed, pOnly := normalizeRawURITarget(raw)
 	if pOnly == "" && req.URL != nil && req.URL.Path != "" {
 		pOnly = req.URL.Path
 	}
@@ -696,7 +747,22 @@ func sanitizeLogToken(s string, maxLen int) string {
 	return out
 }
 
-func (m *EdgeGuardMiddleware) logTrap(reason string, req *http.Request, rawTarget string, clientIP string, bucket string) {
+func (m *EdgeGuardMiddleware) resolveRequestID(inbound string) string {
+	trimmed := strings.TrimSpace(inbound)
+	if trimmed != "" {
+		if len(trimmed) > 64 {
+			trimmed = trimmed[:64]
+		}
+		clean := sanitizeLogToken(trimmed, 64)
+		if clean != "-" {
+			return clean
+		}
+	}
+	seq := atomic.AddUint64(&m.reqSeq, 1)
+	return m.reqPrefix + strconv.FormatUint(seq, 16)
+}
+
+func (m *EdgeGuardMiddleware) logTrap(reason string, req *http.Request, rawTarget string, clientIP string, bucket string, reqID string) {
 	if !m.cfg.LogTraps || m.logOut == nil {
 		return
 	}
@@ -704,17 +770,48 @@ func (m *EdgeGuardMiddleware) logTrap(reason string, req *http.Request, rawTarge
 	if host == "" && req.URL != nil {
 		host = req.URL.Host
 	}
+	ts := m.nowFunc().UTC().Format(time.RFC3339)
+	if m.cfg.LogFormat == logFormatJSON {
+		rec := map[string]interface{}{
+			"ts":      ts,
+			"event":   "EDGE_GUARD_TRAP",
+			"mode":    m.cfg.Mode,
+			"reason":  sanitizeLogToken(reason, 64),
+			"host":    sanitizeLogToken(host, 120),
+			"method":  sanitizeLogToken(req.Method, 16),
+			"uri":     sanitizeLogToken(rawTarget, 200),
+			"client":  sanitizeLogToken(clientIP, 64),
+			"bucket":  sanitizeLogToken(bucket, 64),
+			"req_id":  sanitizeLogToken(reqID, 64),
+			"version": m.feedVersion,
+		}
+		if raw, err := json.Marshal(rec); err == nil {
+			_, _ = m.logOut.Write(append(raw, '\n'))
+			return
+		}
+	}
 	line := fmt.Sprintf(
-		"%s EDGE_GUARD_TRAP reason=%s host=%s method=%s uri=%s client=%s bucket=%s\n",
-		m.nowFunc().UTC().Format(time.RFC3339),
+		"%s EDGE_GUARD_TRAP reason=%s host=%s method=%s uri=%s client=%s bucket=%s req_id=%s\n",
+		ts,
 		sanitizeLogToken(reason, 64),
 		sanitizeLogToken(host, 120),
 		sanitizeLogToken(req.Method, 16),
 		sanitizeLogToken(rawTarget, 200),
 		sanitizeLogToken(clientIP, 64),
 		sanitizeLogToken(bucket, 64),
+		sanitizeLogToken(reqID, 64),
 	)
 	_, _ = io.WriteString(m.logOut, line)
+}
+
+func (m *EdgeGuardMiddleware) writeBlockResponse(rw http.ResponseWriter, status int, reqID string) {
+	if reqID != "" {
+		rw.Header().Set("X-Edge-Guard-Request-ID", reqID)
+	}
+	if status == http.StatusTooManyRequests && m.cfg.RetryAfterSeconds > 0 {
+		rw.Header().Set("Retry-After", strconv.Itoa(m.cfg.RetryAfterSeconds))
+	}
+	http.Error(rw, http.StatusText(status), status)
 }
 
 func cleanHTTPPath(p string) string {
@@ -755,6 +852,227 @@ func (m *EdgeGuardMiddleware) isExemptPath(rawPath string, unescapedPath string,
 		}
 	}
 	return false
+}
+
+func isWebSocketUpgrade(req *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(req.Header.Get("Upgrade")), "websocket")
+}
+
+func isSSEStreamRequest(req *http.Request) bool {
+	return strings.Contains(strings.ToLower(req.Header.Get("Accept")), "text/event-stream")
+}
+
+// multiReadCloser preserves both Read and origBody.Close() without interface embedding (Yaegi v0/v1 safe).
+type multiReadCloser struct {
+	r io.Reader
+	c io.Closer
+}
+
+func (m *multiReadCloser) Read(p []byte) (int, error) {
+	return m.r.Read(p)
+}
+
+func (m *multiReadCloser) Close() error {
+	return m.c.Close()
+}
+
+func isInspectableContentType(rawCT string) (inspectable bool, isForm bool) {
+	trimmed := strings.TrimSpace(rawCT)
+	if trimmed == "" {
+		return true, false
+	}
+	mt, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		// Fail closed on malformed Content-Type headers unless clearly binary/multipart/gRPC.
+		low := strings.ToLower(trimmed)
+		if strings.HasPrefix(low, "multipart/") || strings.HasPrefix(low, "image/") ||
+			strings.HasPrefix(low, "video/") || strings.HasPrefix(low, "audio/") ||
+			strings.Contains(low, "octet-stream") || strings.Contains(low, "grpc") {
+			return false, false
+		}
+		return true, strings.Contains(low, "form-urlencoded")
+	}
+	mt = strings.ToLower(mt)
+	switch mt {
+	case "application/json", "application/graphql", "text/plain", "text/xml", "application/xml":
+		return true, false
+	case "application/x-www-form-urlencoded":
+		return true, true
+	}
+	if strings.HasSuffix(mt, "+json") || strings.HasSuffix(mt, "+xml") {
+		return true, false
+	}
+	return false, false
+}
+
+func (m *EdgeGuardMiddleware) peekInspectableBody(req *http.Request, method string) string {
+	if m.cfg.InspectBodyMaxBytes <= 0 {
+		return ""
+	}
+	if method != http.MethodPost && method != http.MethodPut && method != http.MethodPatch {
+		return ""
+	}
+	if req.Body == nil || req.Body == http.NoBody || isWebSocketUpgrade(req) {
+		return ""
+	}
+	okCT, isForm := isInspectableContentType(req.Header.Get("Content-Type"))
+	if !okCT {
+		return ""
+	}
+	orig := req.Body
+	buf, _ := io.ReadAll(io.LimitReader(orig, int64(m.cfg.InspectBodyMaxBytes)))
+	req.Body = &multiReadCloser{
+		r: io.MultiReader(bytes.NewReader(buf), orig),
+		c: orig,
+	}
+	if len(buf) == 0 {
+		return ""
+	}
+	rawStr := string(buf)
+	if isForm || strings.IndexByte(rawStr, '%') != -1 {
+		unesc := tolerantUnescapeOnce(rawStr, isForm)
+		if unesc != rawStr {
+			return rawStr + "\n" + unesc
+		}
+	}
+	return rawStr
+}
+
+func isBase64TokenChar(c byte) bool {
+	return ('A' <= c && c <= 'Z') ||
+		('a' <= c && c <= 'z') ||
+		('0' <= c && c <= '9') ||
+		c == '-' || c == '_' || c == '+' || c == '/' || c == '='
+}
+
+func decodeBase64Segment(seg string) ([]byte, error) {
+	clean := strings.TrimRight(seg, "=")
+	if strings.IndexAny(clean, "+/") != -1 {
+		clean = strings.ReplaceAll(strings.ReplaceAll(clean, "+", "-"), "/", "_")
+	}
+	return base64.RawURLEncoding.DecodeString(clean)
+}
+
+func nextJWTHeaderStart(s string) int {
+	best := -1
+	prefixes := [5]string{"eyJ", "eyA", "ewo", "ewk", "ew0"}
+	for i := 0; i < len(prefixes); i++ {
+		if idx := strings.Index(s, prefixes[i]); idx != -1 {
+			if best == -1 || idx < best {
+				best = idx
+			}
+		}
+	}
+	return best
+}
+
+// hasAlgNoneJWT structurally decodes up to 6 candidate JWT header segments ("eyJ/eyA/ewo/ewk/ew0...<dot>")
+// and checks whether JSON header field "alg" equals "none" (any case, leading JSON whitespace, or key order, 0% FP).
+func hasAlgNoneJWT(s string) bool {
+	if nextJWTHeaderStart(s) == -1 {
+		return false
+	}
+	offset := 0
+	checked := 0
+	for checked < 6 && offset < len(s) {
+		rel := nextJWTHeaderStart(s[offset:])
+		if rel == -1 {
+			break
+		}
+		start := offset + rel
+		offset = start + 3
+		if start > 0 && isBase64TokenChar(s[start-1]) {
+			continue
+		}
+		end := start + 3
+		maxEnd := start + 512
+		if maxEnd > len(s) {
+			maxEnd = len(s)
+		}
+		for end < maxEnd && isBase64TokenChar(s[end]) {
+			end++
+		}
+		if end-start < 10 || end >= len(s) || s[end] != '.' {
+			continue
+		}
+		checked++
+		rawHdr, err := decodeBase64Segment(s[start:end])
+		if err != nil || len(rawHdr) < 10 || rawHdr[0] != '{' {
+			continue
+		}
+		var hdr map[string]interface{}
+		if json.Unmarshal(rawHdr, &hdr) != nil {
+			continue
+		}
+		if algVal, ok := hdr["alg"].(string); ok {
+			if strings.EqualFold(strings.TrimSpace(algVal), "none") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func checkInboundSSRFHeaders(req *http.Request, decPath string, inspectFull string) string {
+	if req.Header.Get("X-Aws-Ec2-Metadata-Token-Ttl-Seconds") != "" ||
+		req.Header.Get("X-Aws-Ec2-Metadata-Token") != "" {
+		return "EG-SSRF-IMDS-HEADER"
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Metadata-Flavor")), "Google") {
+		return "EG-SSRF-IMDS-HEADER"
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Header.Get("Metadata")), "true") {
+		lowPath := strings.ToLower(decPath)
+		lowFull := strings.ToLower(inspectFull)
+		if strings.Contains(lowPath, "/metadata/instance") ||
+			strings.Contains(lowPath, "/metadata/identity") ||
+			strings.Contains(lowFull, "/metadata/instance") ||
+			strings.Contains(lowFull, "/metadata/identity") {
+			return "EG-SSRF-IMDS-HEADER"
+		}
+	}
+	return ""
+}
+
+func extractOverrideTargets(req *http.Request) (extraPaths []string, extraFull string, flooded bool) {
+	hdrNames := [2]string{"X-Original-URL", "X-Rewrite-URL"}
+	count := 0
+	for i := 0; i < len(hdrNames); i++ {
+		vals := req.Header.Values(hdrNames[i])
+		for j := 0; j < len(vals); j++ {
+			count++
+			if count > 8 {
+				return extraPaths, extraFull, true
+			}
+			v := strings.TrimSpace(vals[j])
+			if v == "" {
+				continue
+			}
+			if len(v) > 2048 {
+				v = v[:2048]
+			}
+			normT, pOnly := normalizeRawURITarget(v)
+			decP := multiPathUnescape(pOnly)
+			if qIdx := strings.IndexByte(decP, '?'); qIdx != -1 {
+				decP = decP[:qIdx]
+			}
+			if fIdx := strings.IndexByte(decP, '#'); fIdx != -1 {
+				decP = decP[:fIdx]
+			}
+			cleanP := cleanHTTPPath(decP)
+			extraPaths = append(extraPaths, decP)
+			if cleanP != decP {
+				extraPaths = append(extraPaths, cleanP)
+			}
+			decF := multiFullTargetUnescape(normT)
+			if extraFull == "" {
+				extraFull = decF
+			} else {
+				extraFull = extraFull + "\n" + decF
+			}
+		}
+	}
+	return extraPaths, extraFull, false
 }
 
 func (m *EdgeGuardMiddleware) maybeTarpit(ctx context.Context) {
@@ -800,7 +1118,8 @@ func (m *EdgeGuardMiddleware) isBucketQuarantined(bucket string, now time.Time) 
 }
 
 // ServeHTTP evaluates every HTTP request against exempt paths, canary token replay, compiled Counter-AI
-// signatures, IPv4 /32 & IPv6 /64 behavioral recon correlation, and downstream 4xx OODA-loop bursts.
+// signatures, bounded request-body inspection, IPv4 /32 & IPv6 /64 behavioral recon correlation,
+// dynamic OpenAPI canary injection, and downstream 4xx OODA-loop bursts.
 func (m *EdgeGuardMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	if !m.cfg.Enabled {
 		m.next.ServeHTTP(rw, req)
@@ -818,13 +1137,18 @@ func (m *EdgeGuardMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 	now := m.nowFunc()
 
 	normTarget, pathOnly := extractNormalizedTarget(req)
+	reqIDHdr := req.Header.Get("X-Request-Id")
+	if len(reqIDHdr) > 512 {
+		reqIDHdr = reqIDHdr[:512]
+	}
+	reqID := m.resolveRequestID(reqIDHdr)
 
 	method := strings.ToUpper(req.Method)
 	if method == "TRACE" || method == "TRACK" || method == "CONNECT" {
-		m.logTrap("EG-BAD-METHOD", req, normTarget, clientIPStr, bucket)
+		m.logTrap("EG-BAD-METHOD", req, normTarget, clientIPStr, bucket, reqID)
 		if m.cfg.Mode != modeObserve {
 			m.quarantineBucket(bucket, now)
-			http.Error(rw, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			m.writeBlockResponse(rw, http.StatusMethodNotAllowed, reqID)
 			return
 		}
 	}
@@ -838,25 +1162,40 @@ func (m *EdgeGuardMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 	}
 	cleanPath := cleanHTTPPath(decPath)
 
-	if m.isExemptPath(pathOnly, decPath, cleanPath) {
+	extraPaths, extraFull, overrideFlooded := extractOverrideTargets(req)
+	if !overrideFlooded && len(extraPaths) == 0 && m.isExemptPath(pathOnly, decPath, cleanPath) {
 		m.next.ServeHTTP(rw, req)
 		return
 	}
 
 	decFull := multiFullTargetUnescape(normTarget)
 	authHdr := req.Header.Get("Authorization")
-	reqIDHdr := req.Header.Get("X-Request-Id")
+	diagHdr := req.Header.Get("X-Diagnostic-Token")
 	if len(authHdr) > 4096 {
 		authHdr = authHdr[:4096]
 	}
-	if len(reqIDHdr) > 512 {
-		reqIDHdr = reqIDHdr[:512]
+	if len(diagHdr) > 512 {
+		diagHdr = diagHdr[:512]
 	}
 
-	inspectFull := decFull
+	peekedBody := m.peekInspectableBody(req, method)
+
+	var fullBuilder strings.Builder
+	fullBuilder.Grow(len(decFull) + len(authHdr) + len(extraFull) + len(peekedBody) + 4)
+	fullBuilder.WriteString(decFull)
 	if m.cfg.Mode != modeNative && authHdr != "" {
-		inspectFull = decFull + " " + authHdr
+		fullBuilder.WriteByte(' ')
+		fullBuilder.WriteString(authHdr)
 	}
+	if extraFull != "" {
+		fullBuilder.WriteByte('\n')
+		fullBuilder.WriteString(extraFull)
+	}
+	if peekedBody != "" {
+		fullBuilder.WriteByte('\n')
+		fullBuilder.WriteString(peekedBody)
+	}
+	inspectFull := fullBuilder.String()
 
 	ua := req.Header.Get("User-Agent")
 	ja4 := ""
@@ -867,10 +1206,14 @@ func (m *EdgeGuardMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 		}
 	}
 
-	headerReplayHits := m.verifyCanaryTokens(normTarget+"\n"+authHdr+"\n"+reqIDHdr, clientIPStr, bucket)
-	if len(headerReplayHits) > 0 {
-		for i := 0; i < len(headerReplayHits); i++ {
-			m.emitCanaryReplayAlert(req, normTarget, clientIPStr, bucket, headerReplayHits[i])
+	canaryScanBlob := normTarget + "\n" + authHdr + "\n" + reqIDHdr + "\n" + diagHdr
+	if peekedBody != "" {
+		canaryScanBlob = canaryScanBlob + "\n" + peekedBody
+	}
+	replayHits := m.verifyCanaryTokens(canaryScanBlob, clientIPStr, bucket)
+	if len(replayHits) > 0 {
+		for i := 0; i < len(replayHits); i++ {
+			m.emitCanaryReplayAlert(req, normTarget, clientIPStr, bucket, reqID, replayHits[i])
 		}
 		if m.cfg.Mode != modeObserve {
 			m.quarantineBucket(bucket, now)
@@ -881,55 +1224,86 @@ func (m *EdgeGuardMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 	matchedAct := ""
 	scoreDelta := 0
 
-	for i := 0; i < len(m.signatures); i++ {
-		cs := &m.signatures[i]
-		matched := false
-		if cs.spec.Target == "user_agent" {
-			matched = cs.rx.MatchString(ua)
-		} else if cs.spec.Target == "full_request" {
-			matched = cs.rx.MatchString(inspectFull)
-		} else {
-			matched = cs.rx.MatchString(decPath) || (cleanPath != decPath && cs.rx.MatchString(cleanPath))
-		}
-		if matched {
-			matchedID = cs.spec.ID
-			matchedAct = cs.spec.Action
-			if cs.spec.Action == "ban" || cs.spec.Action == "canary" || cs.spec.Action == "decoy_proxy" {
-				scoreDelta += cs.spec.Weight
-				break
+	if overrideFlooded {
+		matchedID = "EG-OVERRIDE-HEADER-FLOOD"
+		matchedAct = "ban"
+		scoreDelta = 100
+	} else if ssrfID := checkInboundSSRFHeaders(req, decPath, inspectFull); ssrfID != "" {
+		matchedID = ssrfID
+		matchedAct = "ban"
+		scoreDelta = 100
+	} else if hasAlgNoneJWT(inspectFull) {
+		matchedID = "EG-JWT-ALG-NONE"
+		matchedAct = "ban"
+		scoreDelta = 100
+	}
+
+	if matchedAct == "" {
+		for i := 0; i < len(m.signatures); i++ {
+			cs := &m.signatures[i]
+			matched := false
+			if cs.spec.Target == "user_agent" {
+				matched = cs.rx.MatchString(ua)
+			} else if cs.spec.Target == "full_request" {
+				matched = cs.rx.MatchString(inspectFull)
+			} else {
+				matched = cs.rx.MatchString(decPath) || (cleanPath != decPath && cs.rx.MatchString(cleanPath))
+				if !matched {
+					for j := 0; j < len(extraPaths); j++ {
+						if cs.rx.MatchString(extraPaths[j]) {
+							matched = true
+							break
+						}
+					}
+				}
 			}
-			if cs.spec.Action == "score" && m.cfg.Mode != modeNative {
-				scoreDelta += cs.spec.Weight
+			if matched {
+				matchedID = cs.spec.ID
+				matchedAct = cs.spec.Action
+				if cs.spec.Action == "ban" || cs.spec.Action == "canary" || cs.spec.Action == "decoy_proxy" {
+					scoreDelta += cs.spec.Weight
+					break
+				}
+				if cs.spec.Action == "score" && m.cfg.Mode != modeNative {
+					scoreDelta += cs.spec.Weight
+				}
 			}
 		}
 	}
 
 	isDecoySurface := matchedAct == "decoy_proxy" || isInteractiveDecoyPath(cleanPath)
+	if !isDecoySurface {
+		for i := 0; i < len(extraPaths); i++ {
+			if isInteractiveDecoyPath(extraPaths[i]) {
+				isDecoySurface = true
+				break
+			}
+		}
+	}
 	if isDecoySurface && m.cfg.Mode != modeObserve && (m.cfg.DecoyMode == decoyBuiltin || m.cfg.DecoyMode == decoyProxy) {
-		m.logTrap(nonEmpty(matchedID, "EG-DECOY-CANARY-010"), req, normTarget, clientIPStr, bucket)
+		m.logTrap(nonEmpty(matchedID, "EG-DECOY-CANARY-010"), req, normTarget, clientIPStr, bucket, reqID)
 		m.quarantineBucket(bucket, now)
 		if m.cfg.DecoyMode == decoyProxy && m.decoyUpstream != nil {
 			m.proxyToDecoyUpstream(rw, req, clientIPStr, ja4)
 			return
 		}
-		m.serveBuiltinDecoy(rw, req, normTarget, cleanPath, clientIPStr, bucket, headerReplayHits)
+		m.serveBuiltinDecoy(rw, req, normTarget, cleanPath, clientIPStr, bucket, reqID, replayHits)
 		return
 	}
 
-	if len(headerReplayHits) > 0 && m.cfg.Mode != modeObserve {
-		m.logTrap("CANARY_TOKEN_REPLAYED", req, normTarget, clientIPStr, bucket)
+	if len(replayHits) > 0 && m.cfg.Mode != modeObserve {
 		m.maybeTarpit(req.Context())
-		http.Error(rw, http.StatusText(m.cfg.BlockStatusCode), m.cfg.BlockStatusCode)
+		m.writeBlockResponse(rw, m.cfg.BlockStatusCode, reqID)
 		return
 	}
 	if m.isBucketQuarantined(bucket, now) && m.cfg.Mode != modeObserve {
-		m.logTrap("SUBNET_QUARANTINED", req, normTarget, clientIPStr, bucket)
-		http.Error(rw, http.StatusText(m.cfg.BlockStatusCode), m.cfg.BlockStatusCode)
+		m.logTrap("SUBNET_QUARANTINED", req, normTarget, clientIPStr, bucket, reqID)
+		m.writeBlockResponse(rw, m.cfg.BlockStatusCode, reqID)
 		return
 	}
 
 	if matchedAct == "ban" || matchedAct == "canary" || matchedAct == "decoy_proxy" {
-		m.logTrap(matchedID, req, normTarget, clientIPStr, bucket)
+		m.logTrap(matchedID, req, normTarget, clientIPStr, bucket, reqID)
 		if m.cfg.Mode == modeObserve {
 			rw.Header().Set("X-Edge-Guard-Observe", matchedID)
 			m.next.ServeHTTP(rw, req)
@@ -939,7 +1313,7 @@ func (m *EdgeGuardMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 		if matchedAct == "canary" || matchedAct == "decoy_proxy" {
 			m.maybeTarpit(req.Context())
 		}
-		http.Error(rw, http.StatusText(m.cfg.BlockStatusCode), m.cfg.BlockStatusCode)
+		m.writeBlockResponse(rw, m.cfg.BlockStatusCode, reqID)
 		return
 	}
 
@@ -951,22 +1325,44 @@ func (m *EdgeGuardMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 	preBanned := m.updatePreScore(bucket, now, scoreDelta, ja4, ua)
 	if preBanned {
 		reason := nonEmpty(matchedID, "EG-SCORE-THRESHOLD")
-		m.logTrap(reason, req, normTarget, clientIPStr, bucket)
+		m.logTrap(reason, req, normTarget, clientIPStr, bucket, reqID)
 		if m.cfg.Mode == modeObserve {
 			rw.Header().Set("X-Edge-Guard-Observe", reason)
 			m.next.ServeHTTP(rw, req)
 			return
 		}
-		http.Error(rw, http.StatusText(m.cfg.BlockStatusCode), m.cfg.BlockStatusCode)
+		m.writeBlockResponse(rw, m.cfg.BlockStatusCode, reqID)
 		return
 	}
 
-	rec := &statusRecorder{ResponseWriter: rw, status: http.StatusOK}
-	m.next.ServeHTTP(rec, req)
+	// Bypass ResponseWriter wrapping on WebSocket upgrades and SSE streams to avoid traefik/yaegi#1600.
+	if isWebSocketUpgrade(req) || isSSEStreamRequest(req) {
+		m.next.ServeHTTP(rw, req)
+		return
+	}
 
-	if rec.status == 400 || rec.status == 401 || rec.status == 403 || rec.status == 404 || rec.status == 422 {
+	if m.cfg.InjectOpenAPICanaries && m.cfg.Mode == modeBehavioral && method == http.MethodGet && isOpenAPIJSONPath(cleanPath) {
+		obw := &openAPIBufferWriter{
+			rw:       rw,
+			header:   make(http.Header),
+			status:   http.StatusOK,
+			maxBytes: maxOpenAPIBufferBytes,
+		}
+		m.next.ServeHTTP(obw, req)
+		obw.finalize(m, bucket)
+		m.checkDownstream4xx(obw.status, req, normTarget, clientIPStr, bucket, reqID)
+		return
+	}
+
+	rec := &statusRecorder{rw: rw, status: http.StatusOK}
+	m.next.ServeHTTP(rec, req)
+	m.checkDownstream4xx(rec.status, req, normTarget, clientIPStr, bucket, reqID)
+}
+
+func (m *EdgeGuardMiddleware) checkDownstream4xx(status int, req *http.Request, normTarget string, clientIPStr string, bucket string, reqID string) {
+	if status == 400 || status == 401 || status == 403 || status == 404 || status == 422 {
 		if m.record4xxAndCheckBan(bucket, m.nowFunc()) {
-			m.logTrap("EG-BEHAVIOR-OODA-BURST", req, normTarget, clientIPStr, bucket)
+			m.logTrap("EG-BEHAVIOR-OODA-BURST", req, normTarget, clientIPStr, bucket, reqID)
 		}
 	}
 }
@@ -990,6 +1386,9 @@ func (m *EdgeGuardMiddleware) updatePreScore(bucket string, now time.Time, score
 		st.score += scoreDelta
 	}
 
+	// Intentional parity with edge-guard v2.x scanner-trap.lua: once a bucket has an active recon
+	// score (st.score > 0), trusted watched JA4 hashes amplify per-request to contain rapid OODA
+	// loops (e.g., ARTEX-Ultra), whereas generic programmatic UAs apply once per window.
 	if st.score > 0 {
 		if ja4 != "" && m.ja4Watch[ja4] {
 			st.score += m.ja4ScoreBonus
@@ -1053,7 +1452,7 @@ func (m *EdgeGuardMiddleware) webhookWorker(ctx context.Context) {
 				continue
 			}
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("User-Agent", "edge-guard-traefik/1.0")
+			req.Header.Set("User-Agent", "edge-guard-traefik/1.1")
 			resp, err := m.httpClient.Do(req)
 			if err == nil && resp != nil {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1070,10 +1469,15 @@ func nonEmpty(a string, fallback string) string {
 	return fallback
 }
 
+// statusRecorder holds a named ResponseWriter field (no anonymous interface embedding, avoiding traefik/yaegi#1600).
 type statusRecorder struct {
-	http.ResponseWriter
+	rw          http.ResponseWriter
 	status      int
 	wroteHeader bool
+}
+
+func (r *statusRecorder) Header() http.Header {
+	return r.rw.Header()
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
@@ -1081,7 +1485,7 @@ func (r *statusRecorder) WriteHeader(code int) {
 		r.status = code
 		r.wroteHeader = true
 	}
-	r.ResponseWriter.WriteHeader(code)
+	r.rw.WriteHeader(code)
 }
 
 func (r *statusRecorder) Write(b []byte) (int, error) {
@@ -1089,22 +1493,118 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 		r.status = http.StatusOK
 		r.wroteHeader = true
 	}
-	return r.ResponseWriter.Write(b)
+	return r.rw.Write(b)
 }
 
 func (r *statusRecorder) Flush() {
-	if fl, ok := r.ResponseWriter.(http.Flusher); ok {
+	if fl, ok := r.rw.(http.Flusher); ok {
 		fl.Flush()
 	}
 }
 
 func (r *statusRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if hj, ok := r.ResponseWriter.(http.Hijacker); ok {
+	if hj, ok := r.rw.(http.Hijacker); ok {
 		return hj.Hijack()
 	}
 	return nil, nil, errors.New("edge-guard: underlying ResponseWriter does not implement http.Hijacker")
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter {
-	return r.ResponseWriter
+	return r.rw
+}
+
+func copyHTTPHeaders(dst http.Header, src http.Header) {
+	for k, vals := range src {
+		dst.Del(k)
+		for i := 0; i < len(vals); i++ {
+			dst.Add(k, vals[i])
+		}
+	}
+}
+
+// openAPIBufferWriter buffers uncompressed 200 OK application/json responses up to maxBytes
+// on OpenAPI/Swagger routes so per-bucket HMAC canary endpoints can be injected safely.
+type openAPIBufferWriter struct {
+	rw          http.ResponseWriter
+	header      http.Header
+	status      int
+	wroteHeader bool
+	bypass      bool
+	buf         bytes.Buffer
+	maxBytes    int
+}
+
+func (w *openAPIBufferWriter) Header() http.Header {
+	return w.header
+}
+
+func (w *openAPIBufferWriter) Unwrap() http.ResponseWriter {
+	return w.rw
+}
+
+func (w *openAPIBufferWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.status = code
+	w.wroteHeader = true
+	if code != http.StatusOK || strings.TrimSpace(w.header.Get("Content-Encoding")) != "" {
+		w.bypass = true
+		copyHTTPHeaders(w.rw.Header(), w.header)
+		w.rw.WriteHeader(code)
+		return
+	}
+	mt, _, err := mime.ParseMediaType(w.header.Get("Content-Type"))
+	mt = strings.ToLower(mt)
+	if err != nil || (mt != "application/json" && !strings.HasSuffix(mt, "+json")) {
+		w.bypass = true
+		copyHTTPHeaders(w.rw.Header(), w.header)
+		w.rw.WriteHeader(code)
+	}
+}
+
+func (w *openAPIBufferWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.bypass {
+		return w.rw.Write(p)
+	}
+	if w.buf.Len()+len(p) > w.maxBytes {
+		w.bypass = true
+		copyHTTPHeaders(w.rw.Header(), w.header)
+		w.rw.WriteHeader(w.status)
+		if w.buf.Len() > 0 {
+			_, _ = w.rw.Write(w.buf.Bytes())
+			w.buf.Reset()
+		}
+		return w.rw.Write(p)
+	}
+	return w.buf.Write(p)
+}
+
+func (w *openAPIBufferWriter) finalize(m *EdgeGuardMiddleware, bucket string) {
+	if w.bypass {
+		return
+	}
+	if !w.wroteHeader && w.buf.Len() == 0 {
+		copyHTTPHeaders(w.rw.Header(), w.header)
+		return
+	}
+	outBytes := w.buf.Bytes()
+	modified := false
+	if w.status == http.StatusOK && len(outBytes) > 0 {
+		outBytes, modified = m.injectCanaryIntoOpenAPI(outBytes, bucket)
+	}
+	copyHTTPHeaders(w.rw.Header(), w.header)
+	if modified {
+		w.rw.Header().Del("Content-Length")
+		w.rw.Header().Del("ETag")
+		w.rw.Header().Del("Last-Modified")
+		w.rw.Header().Set("Cache-Control", "no-store, private")
+	}
+	w.rw.WriteHeader(w.status)
+	if len(outBytes) > 0 {
+		_, _ = w.rw.Write(outBytes)
+	}
 }

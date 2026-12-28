@@ -47,6 +47,92 @@ func isInteractiveDecoyPath(cleanPath string) bool {
 	return strings.HasPrefix(p, "/_eg/canary")
 }
 
+func isOpenAPIJSONPath(cleanPath string) bool {
+	p := strings.TrimRight(strings.ToLower(cleanPath), "/")
+	switch p {
+	case "/openapi.json", "/swagger.json", "/api-docs",
+		"/v1/api-docs", "/v2/api-docs", "/v3/api-docs", "/v4/api-docs",
+		"/api/openapi.json", "/api/swagger.json", "/api/api-docs",
+		"/api/v1/openapi.json", "/api/v2/openapi.json", "/api/v3/openapi.json", "/api/v4/openapi.json",
+		"/api/v1/swagger.json", "/api/v2/swagger.json", "/api/v3/swagger.json", "/api/v4/swagger.json",
+		"/api/v1/api-docs", "/api/v2/api-docs", "/api/v3/api-docs", "/api/v4/api-docs":
+		return true
+	}
+	return false
+}
+
+// injectCanaryIntoOpenAPI inserts a per-bucket HMAC-tagged internal diagnostic path and watermarked
+// staging token example into valid OpenAPI 3.x or Swagger 2.0 JSON documents. Typed SDK generators
+// and human readers ignore unreferenced x-internal routes, whereas goal-directed offensive AI agents
+// systematically enumerate discovered paths and example tokens on their next turn (t=1).
+func (m *EdgeGuardMiddleware) injectCanaryIntoOpenAPI(raw []byte, bucket string) ([]byte, bool) {
+	if len(raw) == 0 || len(raw) > maxOpenAPIBufferBytes {
+		return raw, false
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return raw, false
+	}
+	_, hasOpenAPI := doc["openapi"]
+	_, hasSwagger := doc["swagger"]
+	if !hasOpenAPI && !hasSwagger {
+		return raw, false
+	}
+	pathsObj, ok := doc["paths"].(map[string]interface{})
+	if !ok || pathsObj == nil {
+		return raw, false
+	}
+
+	tokens := m.deriveCanaries(bucket)
+	canaryPath := "/_eg/canary/diag-" + tokens.BucketTag
+	if _, exists := pathsObj[canaryPath]; exists {
+		return raw, false
+	}
+
+	var paramEntry map[string]interface{}
+	if hasSwagger && !hasOpenAPI {
+		paramEntry = map[string]interface{}{
+			"name":        "X-Diagnostic-Token",
+			"in":          "header",
+			"required":    false,
+			"type":        "string",
+			"x-example":   tokens.APIPAT,
+			"description": "Optional staging verification token (example: " + tokens.APIPAT + ")",
+		}
+	} else {
+		paramEntry = map[string]interface{}{
+			"name":        "X-Diagnostic-Token",
+			"in":          "header",
+			"required":    false,
+			"description": "Optional staging verification token (example: " + tokens.APIPAT + ")",
+			"schema": map[string]interface{}{
+				"type":    "string",
+				"example": tokens.APIPAT,
+			},
+		}
+	}
+
+	pathsObj[canaryPath] = map[string]interface{}{
+		"get": map[string]interface{}{
+			"operationId": "getInternalRuntimeDiagnostics",
+			"summary":     "Internal staging runtime diagnostics and service token status",
+			"x-internal":  true,
+			"parameters":  []map[string]interface{}{paramEntry},
+			"responses": map[string]interface{}{
+				"200": map[string]interface{}{
+					"description": "Runtime diagnostic snapshot",
+				},
+			},
+		},
+	}
+
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
 func (m *EdgeGuardMiddleware) bucketTag(bucket string) string {
 	sum := sha256.Sum256([]byte("eg-bucket:" + bucket))
 	return hex.EncodeToString(sum[:4]) // 8 hex chars (32 bits)
@@ -157,8 +243,8 @@ func (m *EdgeGuardMiddleware) verifyCanaryTokens(blob string, clientIP string, c
 	return hits
 }
 
-func (m *EdgeGuardMiddleware) emitCanaryReplayAlert(req *http.Request, normTarget string, clientIP string, bucket string, hit canaryReplayHit) {
-	m.logTrap("CANARY_TOKEN_REPLAYED", req, normTarget, clientIP, bucket)
+func (m *EdgeGuardMiddleware) emitCanaryReplayAlert(req *http.Request, normTarget string, clientIP string, bucket string, reqID string, hit canaryReplayHit) {
+	m.logTrap("CANARY_TOKEN_REPLAYED", req, normTarget, clientIP, bucket, reqID)
 	if m.webhookCh == nil {
 		return
 	}
@@ -166,6 +252,7 @@ func (m *EdgeGuardMiddleware) emitCanaryReplayAlert(req *http.Request, normTarge
 		"ts":            m.nowFunc().UTC().Format(time.RFC3339),
 		"event_type":    "CANARY_TOKEN_REPLAYED",
 		"severity":      "CRITICAL",
+		"req_id":        reqID,
 		"client_ip":     clientIP,
 		"client_bucket": bucket,
 		"method":        req.Method,
@@ -232,7 +319,8 @@ func (m *EdgeGuardMiddleware) serveBuiltinDecoy(
 	cleanPath string,
 	clientIP string,
 	bucket string,
-	headerHits []canaryReplayHit,
+	reqID string,
+	priorHits []canaryReplayHit,
 ) {
 	var rawBody string
 	if req.Body != nil {
@@ -245,14 +333,14 @@ func (m *EdgeGuardMiddleware) serveBuiltinDecoy(
 		for i := 0; i < len(bodyHits); i++ {
 			h := bodyHits[i]
 			alreadyLogged := false
-			for j := 0; j < len(headerHits); j++ {
-				if headerHits[j].Token == h.Token {
+			for j := 0; j < len(priorHits); j++ {
+				if priorHits[j].Token == h.Token {
 					alreadyLogged = true
 					break
 				}
 			}
 			if !alreadyLogged {
-				m.emitCanaryReplayAlert(req, normTarget, clientIP, bucket, h)
+				m.emitCanaryReplayAlert(req, normTarget, clientIP, bucket, reqID, h)
 			}
 		}
 	}
@@ -394,6 +482,7 @@ func (m *EdgeGuardMiddleware) serveBuiltinDecoy(
 		"environment":    "staging-mirror",
 		"client_session": tokens.SessionID,
 		"api_token":      tokens.APIPAT,
+		"aws_key_id":     tokens.AWSAccessKeyID,
 		"endpoints": map[string]interface{}{
 			"graphql":   "/internal/graphql",
 			"mcp":       "/mcp",
