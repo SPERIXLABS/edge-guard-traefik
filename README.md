@@ -8,14 +8,14 @@
 
 # edge-guard-traefik
 
-Zero-dependency **Traefik Proxy Counter-AI & Scanner Trap Middleware Plugin** by **[SPERIXLABS LTD](https://sperixlabs.org)** — bringing the L7 signature, bounded request-body inspection, IPv6 `/64` behavioral correlation, and dynamic OpenAPI/MCP/GraphQL canary deception engine of [`SPERIXLABS/edge-guard` v2.1](https://github.com/SPERIXLABS/edge-guard) natively into **Traefik v2.11+ and v3.x** (Docker, Kubernetes IngressRoute, and bare-metal).
+Zero-dependency **Traefik Proxy Counter-AI & Scanner Trap Middleware Plugin** by **[SPERIXLABS LTD](https://sperixlabs.org)** — bringing the L7 signature, bounded request-body inspection, IPv6 `/64` behavioral correlation, and dynamic OpenAPI/MCP/GraphQL canary deception engine of [`SPERIXLABS/edge-guard`](https://github.com/SPERIXLABS/edge-guard) natively into **Traefik v2.11+ and v3.x** (Docker, Kubernetes IngressRoute, and bare-metal).
 
 > [!WARNING]
 > **Safe Rollout:** Set `allowIPs` for your admin/VPN CIDRs and only populate `trustedProxies` with verified upstream load balancer CIDRs (such as Cloudflare or your internal ingress subnet). Start with `mode: observe` if you want to audit `X-Edge-Guard-Observe` headers and logs before enforcing `403` or `429` blocks.
 
 ## Capabilities
 
-1. **Compiled Counter-AI & Scanner Signatures (`feed.json` v2.1, Go RE2, Zero ReDoS):**
+1. **Compiled Counter-AI & Scanner Signatures (Go RE2, Zero ReDoS):**
    - Generated deterministically from `edge-guard`'s signed `signatures/feed.json` (`14` rule families, `200` positive fixtures, `98` negative fixtures) via `edge-guard-ctl compile --traefik-out`.
    - Detects autonomous offensive AI harnesses (**ARTEX**, **ARTEX-Ultra**, **AntiFox / ScopeWeaver**, **Decepticon**, **Plumb**, **Strix**, **Shannon**, **REA**, **HexStrike**, **CyberStrikeAI**, **RedAmon**, **BugTraceAI**) alongside 46 legacy DAST/fuzzer UAs (`katana`, `nuclei`, `ffuf`, `dalfox`, `xsstrike`, `sqlmap`, `zaproxy`, `commix`, `caido`), coding-agent artifacts (`/AGENTS.md`, `/CLAUDE.md`, `/CODEX.md`, `/.claude/*`, `/.codex/*`, `/.roo/*`, `/.cursor/mcp.json`, `/.aider.conf.yml`), OAST callbacks (`oastify.com`, `interact.sh`, `interactsh.com`, `burpcollaborator.net`, `canarytokens.com`, `bxss.me`, `webhook.site`, `sslip.io`), ChatML/MCP `<|tool_call|>` and fullwidth Unicode prompt smuggling, decimal/hex/octal/IPv6 cloud IMDS SSRF, SQLi inline comment bypasses (`UNION/**/SELECT`), SSTI/EL payloads, `__proto__`, and Python `gASV` pickle payloads.
    - Normalizes RFC 9112 absolute-form proxy URIs, `#` fragments, multi-pass tolerant `%XX` path encodings (preserving literal `+` in paths while surviving malformed `%ZZ` bytes), `;` matrix parameters, dot-segment traversals, and `X-Original-URL` / `X-Rewrite-URL` override headers—plus structural base64url JWT `alg:none` header decoding and inbound AWS IMDSv2 / GCP `Metadata-Flavor: Google` / Azure IMDS header traps.
@@ -55,14 +55,14 @@ experimental:
   plugins:
     edgeguard:
       moduleName: "github.com/SPERIXLABS/edge-guard-traefik"
-      version: "v1.1.0"
+      version: "v1.1.1"
 ```
 
 Or via Traefik CLI flags:
 
 ```text
 --experimental.plugins.edgeguard.modulename=github.com/SPERIXLABS/edge-guard-traefik
---experimental.plugins.edgeguard.version=v1.1.0
+--experimental.plugins.edgeguard.version=v1.1.1
 ```
 
 #### Option B — Offline / Air-Gapped Local Mode (`experimental.localPlugins`)
