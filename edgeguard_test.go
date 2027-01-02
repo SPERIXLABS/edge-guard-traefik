@@ -1081,3 +1081,283 @@ func TestTwelveFramework2026ContainmentJSONLogsAndRetryAfter(t *testing.T) {
 		t.Fatalf("unexpected JSON trap log fields: %+v", firstLog)
 	}
 }
+
+func TestSynchronizedMutationRaceBurstDetection(t *testing.T) {
+	cfg := CreateConfig()
+	cfg.Mode = modeBehavioral
+	cfg.LogFormat = logFormatJSON
+	cfg.RaceBurstCount = 6
+	cfg.RaceBurstWindowMs = 1000
+	cfg.RaceBurstScoreBonus = 100
+
+	var logBuf bytes.Buffer
+	var backendHits int
+	var hitMu sync.Mutex
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitMu.Lock()
+		backendHits++
+		hitMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	h, err := New(context.Background(), next, cfg, "race-test")
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	mw := h.(*EdgeGuardMiddleware)
+	mw.logOut = &logBuf
+	now := time.Date(2027, 1, 2, 7, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	mw.nowFunc = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	// 1. Benign 8 rapid GET requests to the same endpoint must NOT trigger race burst (0% FP)
+	for i := 0; i < 8; i++ {
+		req := httptest.NewRequest(http.MethodGet, "http://example.org/api/v1/items", nil)
+		req.RemoteAddr = "192.0.2.10:50000"
+		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("benign GET #%d unexpectedly blocked: %d", i+1, rr.Code)
+		}
+	}
+
+	// 2. Benign spaced POST requests (>1s apart) must NOT trigger race burst
+	for i := 0; i < 8; i++ {
+		clockMu.Lock()
+		now = now.Add(1500 * time.Millisecond)
+		clockMu.Unlock()
+		req := httptest.NewRequest(http.MethodPost, "http://example.org/api/v1/orders", strings.NewReader(`{"qty":1}`))
+		req.RemoteAddr = "192.0.2.11:50000"
+		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("spaced benign POST #%d unexpectedly blocked: %d", i+1, rr.Code)
+		}
+	}
+
+	// 3. Synchronized 8-request concurrent POST burst within <1s (normal Chrome UA) must block #6+ pre-downstream
+	hitMu.Lock()
+	backendHits = 0
+	hitMu.Unlock()
+
+	var wg sync.WaitGroup
+	codes := make([]int, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "http://example.org/api/v1/coupons/redeem", strings.NewReader(`{"code":"RACE100"}`))
+			req.RemoteAddr = "198.51.100.77:51000"
+			req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+			req.Header.Set("Content-Type", "application/json")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			codes[idx] = rr.Code
+		}(i)
+	}
+	wg.Wait()
+
+	blocked := 0
+	for _, c := range codes {
+		if c == http.StatusForbidden {
+			blocked++
+		}
+	}
+	if blocked < 3 {
+		t.Fatalf("expected >=3 of 8 synchronized POSTs to be blocked (6th..8th), got codes=%v", codes)
+	}
+	hitMu.Lock()
+	if backendHits > 5 {
+		t.Fatalf("expected at most 5 backend hits before race burst quarantine, got %d", backendHits)
+	}
+	hitMu.Unlock()
+	if !strings.Contains(logBuf.String(), "EG-BEHAVIOR-RACE-BURST") {
+		t.Fatalf("expected EG-BEHAVIOR-RACE-BURST in trap logs, got: %s", logBuf.String())
+	}
+
+	// 4. ARTEX-Assessment/1.0 UA must be caught by EG-AI-UA-001
+	reqUA := httptest.NewRequest(http.MethodGet, "http://example.org/api/v1/items", nil)
+	reqUA.RemoteAddr = "198.51.100.88:51000"
+	reqUA.Header.Set("User-Agent", "ARTEX-Assessment/1.0 (engagement=FS-17)")
+	rrUA := httptest.NewRecorder()
+	h.ServeHTTP(rrUA, reqUA)
+	if rrUA.Code != http.StatusForbidden {
+		t.Fatalf("expected ARTEX-Assessment/1.0 to be blocked by EG-AI-UA-001, got %d", rrUA.Code)
+	}
+}
+
+func TestRaceBurstInterleavedBypassFixedAndGraphQLExempt(t *testing.T) {
+	cfg := CreateConfig()
+	cfg.Mode = modeBehavioral
+	cfg.LogFormat = logFormatJSON
+	var logBuf bytes.Buffer
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h, err := New(context.Background(), next, cfg, "race-hardening")
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	mw := h.(*EdgeGuardMiddleware)
+	mw.logOut = &logBuf
+	now := time.Date(2027, 1, 2, 7, 10, 0, 0, time.UTC)
+	mw.nowFunc = func() time.Time { return now }
+
+	// 1. Interleaving dummy POST /api/v1/noop between POST /api/v1/coupons/redeem MUST NOT reset raceCount!
+	blocked := false
+	for i := 0; i < 6; i++ {
+		r1 := httptest.NewRequest(http.MethodPost, "http://example.org/api/v1/coupons/redeem", strings.NewReader(`{"code":"A"}`))
+		r1.RemoteAddr = "198.51.100.91:50000"
+		r1.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+		r1.Header.Set("Content-Type", "application/json")
+		w1 := httptest.NewRecorder()
+		h.ServeHTTP(w1, r1)
+		if w1.Code == http.StatusForbidden {
+			blocked = true
+			break
+		}
+		// Interleaved decoy POST to another path
+		r2 := httptest.NewRequest(http.MethodPost, "http://example.org/api/v1/noop", strings.NewReader(`{}`))
+		r2.RemoteAddr = "198.51.100.91:50001"
+		r2.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+		r2.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(httptest.NewRecorder(), r2)
+	}
+	if !blocked {
+		t.Fatalf("interleaved POSTs bypassed multi-slot race burst detector!")
+	}
+
+	// 2. Legitimate SPA firing 8 parallel normal POST /graphql queries within 1s must NOT trip race burst (0% FP)
+	for i := 0; i < 8; i++ {
+		req := httptest.NewRequest(http.MethodPost, "http://example.org/graphql", strings.NewReader(`{"query":"{ viewer { id } }"}`))
+		req.RemoteAddr = "192.0.2.55:50000"
+		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("benign parallel POST /graphql #%d unexpectedly blocked: %d", i+1, rr.Code)
+		}
+	}
+
+	// 3. Explicit disable via RaceBurstCount = -1 allows bursty bulk-ingestion POSTs
+	cfgOff := CreateConfig()
+	cfgOff.Mode = modeBehavioral
+	cfgOff.RaceBurstCount = -1
+	hOff, err := New(context.Background(), next, cfgOff, "race-disabled")
+	if err != nil {
+		t.Fatalf("New disabled failed: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodPost, "http://example.org/api/v1/metrics", strings.NewReader(`{"m":1}`))
+		req.RemoteAddr = "192.0.2.56:50000"
+		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		hOff.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("disabled race burst unexpectedly blocked request #%d: %d", i+1, rr.Code)
+		}
+	}
+}
+
+func TestAuthChurnGraphQLAbuseAndParamFuzzDetectors(t *testing.T) {
+	cfg := CreateConfig()
+	cfg.Mode = modeBehavioral
+	cfg.LogFormat = logFormatJSON
+	var logBuf bytes.Buffer
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/validate") {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	h, err := New(context.Background(), next, cfg, "api-detectors")
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	mw := h.(*EdgeGuardMiddleware)
+	mw.logOut = &logBuf
+	now := time.Date(2027, 1, 2, 7, 20, 0, 0, time.UTC)
+	mw.nowFunc = func() time.Time { return now }
+
+	// 1. Multi-identity credential churn across 2 protected paths (4 distinct tokens each -> +65 + +65 >= 100 -> quarantined)
+	churnBlocked := false
+	for _, pth := range []string{"/api/v1/accounts/42", "/api/v1/orders/99"} {
+		for tok := 1; tok <= 4; tok++ {
+			req := httptest.NewRequest(http.MethodGet, "http://example.org"+pth, nil)
+			req.RemoteAddr = "198.51.100.120:50000"
+			req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+			req.Header.Set("Authorization", fmt.Sprintf("Bearer secret-token-account-%d", tok))
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code == http.StatusForbidden {
+				churnBlocked = true
+			}
+		}
+	}
+	if !churnBlocked || !strings.Contains(logBuf.String(), "EG-BEHAVIOR-AUTH-CHURN") {
+		t.Fatalf("expected EG-BEHAVIOR-AUTH-CHURN quarantine on multi-identity sweep; logs=%s", logBuf.String())
+	}
+	// Ensure plaintext tokens NEVER appear in logs
+	if strings.Contains(logBuf.String(), "secret-token-account-") {
+		t.Fatalf("plaintext credential leaked into trap logs!")
+	}
+
+	// 2. GraphQL batching (>10) + alias flooding (>15) should score and quarantine on sustained abuse; 1 benign introspection passes
+	gqlIntro := httptest.NewRequest(http.MethodPost, "http://example.org/graphql", strings.NewReader(`{"query":"{ __schema { types { name } } }"}`))
+	gqlIntro.RemoteAddr = "192.0.2.121:50000"
+	gqlIntro.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+	gqlIntro.Header.Set("Content-Type", "application/json")
+	rrIntro := httptest.NewRecorder()
+	h.ServeHTTP(rrIntro, gqlIntro)
+	if rrIntro.Code != http.StatusOK {
+		t.Fatalf("single benign GraphQL introspection should pass (score +35 < 100), got %d", rrIntro.Code)
+	}
+
+	var batchItems []string
+	for i := 0; i < 12; i++ {
+		batchItems = append(batchItems, `{"query":"{ viewer { id } }"}`)
+	}
+	batchBody := "[" + strings.Join(batchItems, ",") + "]"
+	var aliases []string
+	for i := 0; i < 18; i++ {
+		aliases = append(aliases, fmt.Sprintf("a%d: user(id:%d){id}", i, i))
+	}
+	aliasBody := fmt.Sprintf(`{"query":"{%s}"}`, strings.Join(aliases, " "))
+
+	for idx, body := range []string{batchBody, aliasBody} {
+		req := httptest.NewRequest(http.MethodPost, "http://example.org/graphql", strings.NewReader(body))
+		req.RemoteAddr = "198.51.100.122:50000"
+		req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if idx == 1 && rr.Code != http.StatusForbidden {
+			t.Fatalf("expected GraphQL batch+alias combo (+55 + +55 >= 100) to quarantine, got %d", rr.Code)
+		}
+	}
+
+	// 3. Per-endpoint spaced 422 schema/param fuzzing across 2 endpoints (+55 + +55 >= 100 -> quarantine)
+	// Spaced >1s apart so it exercises EG-BEHAVIOR-PARAM-FUZZ specifically rather than EG-BEHAVIOR-RACE-BURST.
+	for _, pth := range []string{"/api/v1/validate/a", "/api/v1/validate/b"} {
+		for i := 0; i < 6; i++ {
+			now = now.Add(1500 * time.Millisecond)
+			req := httptest.NewRequest(http.MethodPost, "http://example.org"+pth, strings.NewReader(`{"bad":true}`))
+			req.RemoteAddr = "198.51.100.123:50000"
+			req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/134.0")
+			req.Header.Set("Content-Type", "application/json")
+			h.ServeHTTP(httptest.NewRecorder(), req)
+		}
+	}
+	if !strings.Contains(logBuf.String(), "EG-BEHAVIOR-PARAM-FUZZ") {
+		t.Fatalf("expected EG-BEHAVIOR-PARAM-FUZZ in trap logs; logs=%s", logBuf.String())
+	}
+}

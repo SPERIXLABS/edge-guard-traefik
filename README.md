@@ -186,6 +186,19 @@ spec:
 | `oodaBurst4xxCount` | `int` | `12` | Downstream `400/401/403/404/422` count within `oodaBurstWindowSeconds` that adds `oodaBurstScoreBonus`. |
 | `oodaBurstWindowSeconds` | `int` | `25` | Window in seconds for OODA-loop `4xx` burst detection. |
 | `oodaBurstScoreBonus` | `int` | `45` | Behavioral score added when a bucket exceeds `oodaBurst4xxCount`. |
+| `raceBurstCount` | `int` | `6` | Identical `(method, path)` state-mutating (`POST`/`PUT`/`PATCH`/`DELETE`) requests within `raceBurstWindowMs` that trigger `EG-BEHAVIOR-RACE-BURST` pre-downstream (set `-1` to disable; tracked across 8 per-bucket slots to resist endpoint interleaving). |
+| `raceBurstWindowMs` | `int` | `1000` | Tight millisecond window for synchronized single-packet / last-byte mutation burst detection. |
+| `raceBurstScoreBonus` | `int` | `100` | Behavioral score added when a bucket reaches `raceBurstCount`. |
+| `raceBurstExemptPaths` | `[]string` | `["/graphql"]` | Lowercase exact paths exempt from synchronized mutation burst counting (protects legitimate parallel GraphQL client queries). |
+| `authChurnTokens` | `int` | `4` | Distinct SHA-256 credential digests (`Authorization`/`Cookie`/`X-API-Key`) hitting the same path within `authChurnWindowSeconds` that trigger `EG-BEHAVIOR-AUTH-CHURN` (set `-1` to disable; plaintext secrets are never stored or logged). |
+| `authChurnWindowSeconds` | `int` | `30` | Window in seconds for multi-identity credential churn correlation. |
+| `authChurnScoreBonus` | `int` | `65` | Behavioral score added when a bucket reaches `authChurnTokens`. |
+| `graphQLMaxBatch` | `int` | `10` | Maximum JSON batch array items allowed on `POST` GraphQL endpoints before adding `graphQLAbuseScoreBonus` (`-1` disables). |
+| `graphQLMaxAliases` | `int` | `15` | Maximum GraphQL field aliases allowed per query before adding `graphQLAbuseScoreBonus` (`-1` disables). |
+| `graphQLAbuseScoreBonus` | `int` | `55` | Behavioral score added on GraphQL batching or alias-flood abuse (`__schema`/`__type` introspection scores `+35` so single benign IDE loads pass). |
+| `paramFuzz4xxCount` | `int` | `6` | Downstream `400`/`422` validation errors on the same path within `paramFuzzWindowSeconds` that trigger `EG-BEHAVIOR-PARAM-FUZZ` (`-1` disables). |
+| `paramFuzzWindowSeconds` | `int` | `15` | Window in seconds for per-endpoint schema/parameter validation-error fuzzing detection. |
+| `paramFuzzScoreBonus` | `int` | `55` | Behavioral score added when a bucket reaches `paramFuzz4xxCount`. |
 | `ipv6BanPrefixLen` | `int` | `64` | IPv6 prefix length used for behavioral correlation and quarantine. |
 | `maxTrackedBuckets` | `int` | `16384` | Hard cap on tracked IPv4 `/32` + IPv6 `/64` buckets across 16 shards (prevents memory exhaustion under distributed floods). |
 | `tarpitDelayMs` | `int` | `0` | Optional bounded delay in milliseconds (`0–5000`) applied to canary hits and canary replays before returning `blockStatusCode`. |

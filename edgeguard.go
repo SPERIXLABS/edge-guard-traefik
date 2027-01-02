@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -65,6 +67,19 @@ type Config struct {
 	OODABurst4xxCount      int      `json:"oodaBurst4xxCount,omitempty" yaml:"oodaBurst4xxCount,omitempty" toml:"oodaBurst4xxCount,omitempty" mapstructure:"oodaBurst4xxCount"`
 	OODABurstWindowSeconds int      `json:"oodaBurstWindowSeconds,omitempty" yaml:"oodaBurstWindowSeconds,omitempty" toml:"oodaBurstWindowSeconds,omitempty" mapstructure:"oodaBurstWindowSeconds"`
 	OODABurstScoreBonus    int      `json:"oodaBurstScoreBonus,omitempty" yaml:"oodaBurstScoreBonus,omitempty" toml:"oodaBurstScoreBonus,omitempty" mapstructure:"oodaBurstScoreBonus"`
+	RaceBurstCount         int      `json:"raceBurstCount,omitempty" yaml:"raceBurstCount,omitempty" toml:"raceBurstCount,omitempty" mapstructure:"raceBurstCount"`
+	RaceBurstWindowMs      int      `json:"raceBurstWindowMs,omitempty" yaml:"raceBurstWindowMs,omitempty" toml:"raceBurstWindowMs,omitempty" mapstructure:"raceBurstWindowMs"`
+	RaceBurstScoreBonus    int      `json:"raceBurstScoreBonus,omitempty" yaml:"raceBurstScoreBonus,omitempty" toml:"raceBurstScoreBonus,omitempty" mapstructure:"raceBurstScoreBonus"`
+	RaceBurstExemptPaths   []string `json:"raceBurstExemptPaths,omitempty" yaml:"raceBurstExemptPaths,omitempty" toml:"raceBurstExemptPaths,omitempty" mapstructure:"raceBurstExemptPaths"`
+	AuthChurnTokens        int      `json:"authChurnTokens,omitempty" yaml:"authChurnTokens,omitempty" toml:"authChurnTokens,omitempty" mapstructure:"authChurnTokens"`
+	AuthChurnWindowSeconds int      `json:"authChurnWindowSeconds,omitempty" yaml:"authChurnWindowSeconds,omitempty" toml:"authChurnWindowSeconds,omitempty" mapstructure:"authChurnWindowSeconds"`
+	AuthChurnScoreBonus    int      `json:"authChurnScoreBonus,omitempty" yaml:"authChurnScoreBonus,omitempty" toml:"authChurnScoreBonus,omitempty" mapstructure:"authChurnScoreBonus"`
+	GraphQLMaxBatch        int      `json:"graphQLMaxBatch,omitempty" yaml:"graphQLMaxBatch,omitempty" toml:"graphQLMaxBatch,omitempty" mapstructure:"graphQLMaxBatch"`
+	GraphQLMaxAliases      int      `json:"graphQLMaxAliases,omitempty" yaml:"graphQLMaxAliases,omitempty" toml:"graphQLMaxAliases,omitempty" mapstructure:"graphQLMaxAliases"`
+	GraphQLAbuseScoreBonus int      `json:"graphQLAbuseScoreBonus,omitempty" yaml:"graphQLAbuseScoreBonus,omitempty" toml:"graphQLAbuseScoreBonus,omitempty" mapstructure:"graphQLAbuseScoreBonus"`
+	ParamFuzz4xxCount      int      `json:"paramFuzz4xxCount,omitempty" yaml:"paramFuzz4xxCount,omitempty" toml:"paramFuzz4xxCount,omitempty" mapstructure:"paramFuzz4xxCount"`
+	ParamFuzzWindowSeconds int      `json:"paramFuzzWindowSeconds,omitempty" yaml:"paramFuzzWindowSeconds,omitempty" toml:"paramFuzzWindowSeconds,omitempty" mapstructure:"paramFuzzWindowSeconds"`
+	ParamFuzzScoreBonus    int      `json:"paramFuzzScoreBonus,omitempty" yaml:"paramFuzzScoreBonus,omitempty" toml:"paramFuzzScoreBonus,omitempty" mapstructure:"paramFuzzScoreBonus"`
 	IPv6BanPrefixLen       int      `json:"ipv6BanPrefixLen,omitempty" yaml:"ipv6BanPrefixLen,omitempty" toml:"ipv6BanPrefixLen,omitempty" mapstructure:"ipv6BanPrefixLen"`
 	MaxTrackedBuckets      int      `json:"maxTrackedBuckets,omitempty" yaml:"maxTrackedBuckets,omitempty" toml:"maxTrackedBuckets,omitempty" mapstructure:"maxTrackedBuckets"`
 	TarpitDelayMs          int      `json:"tarpitDelayMs,omitempty" yaml:"tarpitDelayMs,omitempty" toml:"tarpitDelayMs,omitempty" mapstructure:"tarpitDelayMs"`
@@ -93,6 +108,19 @@ func CreateConfig() *Config {
 		OODABurst4xxCount:      DefaultPolicy.OODABurst4xxCount,
 		OODABurstWindowSeconds: DefaultPolicy.OODABurstWindowSeconds,
 		OODABurstScoreBonus:    DefaultPolicy.OODABurstScoreBonus,
+		RaceBurstCount:         DefaultPolicy.RaceBurstCount,
+		RaceBurstWindowMs:      DefaultPolicy.RaceBurstWindowMs,
+		RaceBurstScoreBonus:    DefaultPolicy.RaceBurstScoreBonus,
+		RaceBurstExemptPaths:   []string{"/graphql"},
+		AuthChurnTokens:        DefaultPolicy.AuthChurnTokens,
+		AuthChurnWindowSeconds: DefaultPolicy.AuthChurnWindowSeconds,
+		AuthChurnScoreBonus:    DefaultPolicy.AuthChurnScoreBonus,
+		GraphQLMaxBatch:        10,
+		GraphQLMaxAliases:      15,
+		GraphQLAbuseScoreBonus: 55,
+		ParamFuzz4xxCount:      6,
+		ParamFuzzWindowSeconds: 15,
+		ParamFuzzScoreBonus:    55,
 		IPv6BanPrefixLen:       DefaultPolicy.IPv6BanPrefixLen,
 		MaxTrackedBuckets:      16384,
 		TarpitDelayMs:          0,
@@ -107,6 +135,21 @@ type compiledSignature struct {
 	rx   *regexp.Regexp
 }
 
+type raceSlot struct {
+	key          string
+	count        int
+	windowEnd    time.Time
+	bonusApplied bool
+}
+
+type authChurnSlot struct {
+	path         string
+	hashes       [8]uint64
+	hashCount    int
+	windowEnd    time.Time
+	bonusApplied bool
+}
+
 type bucketState struct {
 	score            int
 	scoreWindowEnd   time.Time
@@ -114,6 +157,9 @@ type bucketState struct {
 	err4xxCount      int
 	err4xxWindowEnd  time.Time
 	oodaBonusApplied bool
+	raceSlots        [8]raceSlot
+	paramFuzzSlots   [4]raceSlot
+	authChurnSlots   [4]authChurnSlot
 	bannedUntil      time.Time
 	lastSeen         time.Time
 }
@@ -164,6 +210,7 @@ type EdgeGuardMiddleware struct {
 	feedVersion      string
 	exemptExact      map[string]bool
 	exemptPrefixes   []string
+	raceExemptExact  map[string]bool
 	signatures       []compiledSignature
 	progUARegex      *regexp.Regexp
 	ja4Watch         map[string]bool
@@ -179,6 +226,7 @@ type EdgeGuardMiddleware struct {
 	decoyUpstream    *url.URL
 	httpClient       *http.Client
 	webhookCh        chan []byte
+	logMu            sync.Mutex
 	logOut           io.Writer
 	nowFunc          func() time.Time
 }
@@ -286,6 +334,42 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 	}
 	if cfg.OODABurstScoreBonus <= 0 {
 		cfg.OODABurstScoreBonus = DefaultPolicy.OODABurstScoreBonus
+	}
+	if cfg.RaceBurstCount == 0 {
+		cfg.RaceBurstCount = DefaultPolicy.RaceBurstCount
+	}
+	if cfg.RaceBurstWindowMs <= 0 {
+		cfg.RaceBurstWindowMs = DefaultPolicy.RaceBurstWindowMs
+	}
+	if cfg.RaceBurstScoreBonus <= 0 {
+		cfg.RaceBurstScoreBonus = DefaultPolicy.RaceBurstScoreBonus
+	}
+	if cfg.AuthChurnTokens == 0 {
+		cfg.AuthChurnTokens = DefaultPolicy.AuthChurnTokens
+	}
+	if cfg.AuthChurnWindowSeconds <= 0 {
+		cfg.AuthChurnWindowSeconds = DefaultPolicy.AuthChurnWindowSeconds
+	}
+	if cfg.AuthChurnScoreBonus <= 0 {
+		cfg.AuthChurnScoreBonus = DefaultPolicy.AuthChurnScoreBonus
+	}
+	if cfg.GraphQLMaxBatch == 0 {
+		cfg.GraphQLMaxBatch = 10
+	}
+	if cfg.GraphQLMaxAliases == 0 {
+		cfg.GraphQLMaxAliases = 15
+	}
+	if cfg.GraphQLAbuseScoreBonus <= 0 {
+		cfg.GraphQLAbuseScoreBonus = 55
+	}
+	if cfg.ParamFuzz4xxCount == 0 {
+		cfg.ParamFuzz4xxCount = 6
+	}
+	if cfg.ParamFuzzWindowSeconds <= 0 {
+		cfg.ParamFuzzWindowSeconds = 15
+	}
+	if cfg.ParamFuzzScoreBonus <= 0 {
+		cfg.ParamFuzzScoreBonus = 55
 	}
 	if cfg.IPv6BanPrefixLen <= 0 || cfg.IPv6BanPrefixLen > 128 {
 		cfg.IPv6BanPrefixLen = 64
@@ -452,6 +536,17 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 		},
 	}
 
+	raceExemptExact := make(map[string]bool)
+	if cfg.RaceBurstExemptPaths == nil {
+		raceExemptExact["/graphql"] = true
+	} else {
+		for i := 0; i < len(cfg.RaceBurstExemptPaths); i++ {
+			if trimmed := strings.TrimSpace(cfg.RaceBurstExemptPaths[i]); trimmed != "" {
+				raceExemptExact[strings.ToLower(trimmed)] = true
+			}
+		}
+	}
+
 	m := &EdgeGuardMiddleware{
 		name:             name,
 		next:             next,
@@ -459,6 +554,7 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 		feedVersion:      feedVer,
 		exemptExact:      exemptExact,
 		exemptPrefixes:   exemptPrefixes,
+		raceExemptExact:  raceExemptExact,
 		signatures:       compiled,
 		progUARegex:      progRX,
 		ja4Watch:         ja4Map,
@@ -786,7 +882,9 @@ func (m *EdgeGuardMiddleware) logTrap(reason string, req *http.Request, rawTarge
 			"version": m.feedVersion,
 		}
 		if raw, err := json.Marshal(rec); err == nil {
+			m.logMu.Lock()
 			_, _ = m.logOut.Write(append(raw, '\n'))
+			m.logMu.Unlock()
 			return
 		}
 	}
@@ -801,7 +899,9 @@ func (m *EdgeGuardMiddleware) logTrap(reason string, req *http.Request, rawTarge
 		sanitizeLogToken(bucket, 64),
 		sanitizeLogToken(reqID, 64),
 	)
+	m.logMu.Lock()
 	_, _ = io.WriteString(m.logOut, line)
+	m.logMu.Unlock()
 }
 
 func (m *EdgeGuardMiddleware) writeBlockResponse(rw http.ResponseWriter, status int, reqID string) {
@@ -1322,6 +1422,48 @@ func (m *EdgeGuardMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 		return
 	}
 
+	if m.cfg.RaceBurstCount > 0 && isStateMutatingMethod(method) && !m.raceExemptExact[strings.ToLower(cleanPath)] {
+		if m.recordMutationBurstAndCheckBan(bucket, method, cleanPath, now) {
+			m.logTrap("EG-BEHAVIOR-RACE-BURST", req, normTarget, clientIPStr, bucket, reqID)
+			if m.cfg.Mode == modeObserve {
+				rw.Header().Set("X-Edge-Guard-Observe", "EG-BEHAVIOR-RACE-BURST")
+				m.next.ServeHTTP(rw, req)
+				return
+			}
+			m.writeBlockResponse(rw, m.cfg.BlockStatusCode, reqID)
+			return
+		}
+	}
+
+	if m.cfg.AuthChurnTokens > 0 {
+		if credHash, hasCred := credentialFingerprint(req); hasCred {
+			if churnScore, churnBanned := m.recordAuthChurn(bucket, cleanPath, credHash, now); churnScore > 0 {
+				if matchedID == "" {
+					matchedID = "EG-BEHAVIOR-AUTH-CHURN"
+				}
+				if churnBanned {
+					m.logTrap("EG-BEHAVIOR-AUTH-CHURN", req, normTarget, clientIPStr, bucket, reqID)
+					if m.cfg.Mode == modeObserve {
+						rw.Header().Set("X-Edge-Guard-Observe", "EG-BEHAVIOR-AUTH-CHURN")
+						m.next.ServeHTTP(rw, req)
+						return
+					}
+					m.writeBlockResponse(rw, m.cfg.BlockStatusCode, reqID)
+					return
+				}
+			}
+		}
+	}
+
+	if method == http.MethodPost && peekedBody != "" && isGraphQLEndpoint(cleanPath, req.Header.Get("Content-Type")) {
+		if gqlReason, gqlPts := m.inspectGraphQLAbuse(peekedBody); gqlPts > 0 {
+			scoreDelta += gqlPts
+			if matchedID == "" {
+				matchedID = gqlReason
+			}
+		}
+	}
+
 	preBanned := m.updatePreScore(bucket, now, scoreDelta, ja4, ua)
 	if preBanned {
 		reason := nonEmpty(matchedID, "EG-SCORE-THRESHOLD")
@@ -1350,18 +1492,24 @@ func (m *EdgeGuardMiddleware) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 		}
 		m.next.ServeHTTP(obw, req)
 		obw.finalize(m, bucket)
-		m.checkDownstream4xx(obw.status, req, normTarget, clientIPStr, bucket, reqID)
+		m.checkDownstream4xx(obw.status, cleanPath, req, normTarget, clientIPStr, bucket, reqID)
 		return
 	}
 
 	rec := &statusRecorder{rw: rw, status: http.StatusOK}
 	m.next.ServeHTTP(rec, req)
-	m.checkDownstream4xx(rec.status, req, normTarget, clientIPStr, bucket, reqID)
+	m.checkDownstream4xx(rec.status, cleanPath, req, normTarget, clientIPStr, bucket, reqID)
 }
 
-func (m *EdgeGuardMiddleware) checkDownstream4xx(status int, req *http.Request, normTarget string, clientIPStr string, bucket string, reqID string) {
+func (m *EdgeGuardMiddleware) checkDownstream4xx(status int, cleanPath string, req *http.Request, normTarget string, clientIPStr string, bucket string, reqID string) {
+	now := m.nowFunc()
+	if (status == 400 || status == 422) && m.cfg.ParamFuzz4xxCount > 0 {
+		if m.recordParamFuzz4xxAndCheckBan(bucket, cleanPath, now) {
+			m.logTrap("EG-BEHAVIOR-PARAM-FUZZ", req, normTarget, clientIPStr, bucket, reqID)
+		}
+	}
 	if status == 400 || status == 401 || status == 403 || status == 404 || status == 422 {
-		if m.record4xxAndCheckBan(bucket, m.nowFunc()) {
+		if m.record4xxAndCheckBan(bucket, now) {
 			m.logTrap("EG-BEHAVIOR-OODA-BURST", req, normTarget, clientIPStr, bucket, reqID)
 		}
 	}
@@ -1403,6 +1551,237 @@ func (m *EdgeGuardMiddleware) updatePreScore(bucket string, now time.Time, score
 			st.bannedUntil = now.Add(time.Duration(m.cfg.BanDurationSeconds) * time.Second)
 		}
 		return true
+	}
+	return false
+}
+
+func isStateMutatingMethod(method string) bool {
+	return method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
+}
+
+func findOrAllocRaceSlot(slots []raceSlot, key string, now time.Time, window time.Duration) *raceSlot {
+	freeIdx := -1
+	evictIdx := 0
+	for i := 0; i < len(slots); i++ {
+		if slots[i].key == key {
+			if now.After(slots[i].windowEnd) {
+				slots[i] = raceSlot{key: key, windowEnd: now.Add(window)}
+			}
+			return &slots[i]
+		}
+		if freeIdx == -1 && (slots[i].key == "" || now.After(slots[i].windowEnd)) {
+			freeIdx = i
+		}
+		if slots[i].count < slots[evictIdx].count {
+			evictIdx = i
+		}
+	}
+	idx := freeIdx
+	if idx == -1 {
+		idx = evictIdx
+	}
+	slots[idx] = raceSlot{key: key, windowEnd: now.Add(window)}
+	return &slots[idx]
+}
+
+func (m *EdgeGuardMiddleware) recordMutationBurstAndCheckBan(bucket string, method string, cleanPath string, now time.Time) bool {
+	sh := &m.shards[shardIndex(bucket)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	st := sh.getOrCreate(bucket, now)
+	if m.cfg.Mode == modeBehavioral && now.Before(st.bannedUntil) {
+		return true
+	}
+
+	raceKey := method + ":" + cleanPath
+	if len(raceKey) > 128 {
+		raceKey = raceKey[:128]
+	}
+	if now.After(st.scoreWindowEnd) {
+		st.score = 0
+		st.progBonusApplied = false
+		st.scoreWindowEnd = now.Add(time.Duration(m.cfg.WindowSeconds) * time.Second)
+	}
+
+	slot := findOrAllocRaceSlot(st.raceSlots[:], raceKey, now, time.Duration(m.cfg.RaceBurstWindowMs)*time.Millisecond)
+	slot.count++
+	if slot.count >= m.cfg.RaceBurstCount {
+		if !slot.bonusApplied {
+			st.score += m.cfg.RaceBurstScoreBonus
+			slot.bonusApplied = true
+		}
+		if st.score >= m.cfg.BanThresholdScore {
+			if m.cfg.Mode == modeBehavioral {
+				st.bannedUntil = now.Add(time.Duration(m.cfg.BanDurationSeconds) * time.Second)
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// credentialFingerprint hashes Authorization/Cookie/X-API-Key into a 64-bit digest without retaining plaintext secrets.
+func credentialFingerprint(req *http.Request) (uint64, bool) {
+	auth := strings.TrimSpace(req.Header.Get("Authorization"))
+	cookie := strings.TrimSpace(req.Header.Get("Cookie"))
+	apiKey := strings.TrimSpace(req.Header.Get("X-API-Key"))
+	if auth == "" && cookie == "" && apiKey == "" {
+		return 0, false
+	}
+	if len(auth) > 2048 {
+		auth = auth[:2048]
+	}
+	if len(cookie) > 2048 {
+		cookie = cookie[:2048]
+	}
+	if len(apiKey) > 512 {
+		apiKey = apiKey[:512]
+	}
+	sum := sha256.Sum256([]byte(auth + "\x00" + cookie + "\x00" + apiKey))
+	return binary.BigEndian.Uint64(sum[:8]), true
+}
+
+func (m *EdgeGuardMiddleware) recordAuthChurn(bucket string, cleanPath string, credHash uint64, now time.Time) (int, bool) {
+	sh := &m.shards[shardIndex(bucket)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	st := sh.getOrCreate(bucket, now)
+	if now.After(st.scoreWindowEnd) {
+		st.score = 0
+		st.progBonusApplied = false
+		st.scoreWindowEnd = now.Add(time.Duration(m.cfg.WindowSeconds) * time.Second)
+	}
+
+	pKey := cleanPath
+	if len(pKey) > 128 {
+		pKey = pKey[:128]
+	}
+	win := time.Duration(m.cfg.AuthChurnWindowSeconds) * time.Second
+	var slot *authChurnSlot
+	freeIdx := -1
+	evictIdx := 0
+	for i := 0; i < len(st.authChurnSlots); i++ {
+		if st.authChurnSlots[i].path == pKey {
+			if now.After(st.authChurnSlots[i].windowEnd) {
+				st.authChurnSlots[i] = authChurnSlot{path: pKey, windowEnd: now.Add(win)}
+			}
+			slot = &st.authChurnSlots[i]
+			break
+		}
+		if freeIdx == -1 && (st.authChurnSlots[i].path == "" || now.After(st.authChurnSlots[i].windowEnd)) {
+			freeIdx = i
+		}
+		if st.authChurnSlots[i].hashCount < st.authChurnSlots[evictIdx].hashCount {
+			evictIdx = i
+		}
+	}
+	if slot == nil {
+		idx := freeIdx
+		if idx == -1 {
+			idx = evictIdx
+		}
+		st.authChurnSlots[idx] = authChurnSlot{path: pKey, windowEnd: now.Add(win)}
+		slot = &st.authChurnSlots[idx]
+	}
+
+	found := false
+	for i := 0; i < slot.hashCount; i++ {
+		if slot.hashes[i] == credHash {
+			found = true
+			break
+		}
+	}
+	if !found && slot.hashCount < len(slot.hashes) {
+		slot.hashes[slot.hashCount] = credHash
+		slot.hashCount++
+	}
+
+	if slot.hashCount >= m.cfg.AuthChurnTokens && !slot.bonusApplied {
+		slot.bonusApplied = true
+		st.score += m.cfg.AuthChurnScoreBonus
+		if st.score >= m.cfg.BanThresholdScore {
+			if m.cfg.Mode == modeBehavioral {
+				st.bannedUntil = now.Add(time.Duration(m.cfg.BanDurationSeconds) * time.Second)
+			}
+			return m.cfg.AuthChurnScoreBonus, true
+		}
+		return m.cfg.AuthChurnScoreBonus, false
+	}
+	return 0, false
+}
+
+var graphQLAliasRX = regexp.MustCompile(`\b[A-Za-z_][A-Za-z0-9_]{0,32}\s*:\s*[A-Za-z_][A-Za-z0-9_]{0,32}\s*[({]`)
+
+func isGraphQLEndpoint(cleanPath string, contentType string) bool {
+	lp := strings.ToLower(cleanPath)
+	lct := strings.ToLower(contentType)
+	return strings.Contains(lp, "graphql") || strings.Contains(lct, "application/graphql")
+}
+
+func (m *EdgeGuardMiddleware) inspectGraphQLAbuse(body string) (string, int) {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return "", 0
+	}
+	// 1. Batched GraphQL JSON array flooding: [{query:...}, {query:...}, ...]
+	if m.cfg.GraphQLMaxBatch > 0 && strings.HasPrefix(trimmed, "[") {
+		var batch []json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &batch); err == nil && len(batch) > m.cfg.GraphQLMaxBatch {
+			return "EG-GRAPHQL-BATCH-ABUSE", m.cfg.GraphQLAbuseScoreBonus
+		}
+	}
+	// Extract GraphQL query text when JSON-wrapped so JSON keys ("query":) are not miscounted as GraphQL aliases.
+	queryText := trimmed
+	if strings.HasPrefix(trimmed, "{") {
+		var obj struct {
+			Query string `json:"query"`
+		}
+		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj.Query != "" {
+			queryText = obj.Query
+		}
+	}
+	// 2. Alias flooding (e.g. a1: login(...), a2: login(...), ...)
+	if m.cfg.GraphQLMaxAliases > 0 {
+		matches := graphQLAliasRX.FindAllStringIndex(queryText, m.cfg.GraphQLMaxAliases+1)
+		if len(matches) > m.cfg.GraphQLMaxAliases {
+			return "EG-GRAPHQL-ALIAS-ABUSE", m.cfg.GraphQLAbuseScoreBonus
+		}
+	}
+	// 3. Schema introspection scoring (+35 so a single benign IDE query passes, repeated probing escalates)
+	if strings.Contains(queryText, "__schema") || strings.Contains(queryText, "__type(") {
+		return "EG-GRAPHQL-INTROSPECTION", 35
+	}
+	return "", 0
+}
+
+func (m *EdgeGuardMiddleware) recordParamFuzz4xxAndCheckBan(bucket string, cleanPath string, now time.Time) bool {
+	sh := &m.shards[shardIndex(bucket)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
+	st := sh.getOrCreate(bucket, now)
+	if now.After(st.scoreWindowEnd) {
+		st.score = 0
+		st.progBonusApplied = false
+		st.scoreWindowEnd = now.Add(time.Duration(m.cfg.WindowSeconds) * time.Second)
+	}
+	pKey := cleanPath
+	if len(pKey) > 128 {
+		pKey = pKey[:128]
+	}
+	slot := findOrAllocRaceSlot(st.paramFuzzSlots[:], pKey, now, time.Duration(m.cfg.ParamFuzzWindowSeconds)*time.Second)
+	slot.count++
+	if slot.count >= m.cfg.ParamFuzz4xxCount && !slot.bonusApplied {
+		slot.bonusApplied = true
+		st.score += m.cfg.ParamFuzzScoreBonus
+		if st.score >= m.cfg.BanThresholdScore {
+			if m.cfg.Mode == modeBehavioral {
+				st.bannedUntil = now.Add(time.Duration(m.cfg.BanDurationSeconds) * time.Second)
+			}
+			return true
+		}
 	}
 	return false
 }

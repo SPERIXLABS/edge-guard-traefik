@@ -16,6 +16,12 @@ type BehavioralPolicySpec struct {
 	OODABurst4xxCount            int
 	OODABurstWindowSeconds       int
 	OODABurstScoreBonus          int
+	RaceBurstCount               int
+	RaceBurstWindowMs            int
+	RaceBurstScoreBonus          int
+	AuthChurnTokens              int
+	AuthChurnWindowSeconds       int
+	AuthChurnScoreBonus          int
 	ProgrammaticClientUARegex    string
 	ProgrammaticClientScoreBonus int
 	JA4WatchHashes               []string
@@ -47,6 +53,12 @@ var DefaultPolicy = BehavioralPolicySpec{
 	OODABurst4xxCount:            12,
 	OODABurstWindowSeconds:       25,
 	OODABurstScoreBonus:          45,
+	RaceBurstCount:               6,
+	RaceBurstWindowMs:            1000,
+	RaceBurstScoreBonus:          100,
+	AuthChurnTokens:              4,
+	AuthChurnWindowSeconds:       30,
+	AuthChurnScoreBonus:          65,
 	ProgrammaticClientUARegex:    "(?:Go-http-client/|python-httpx/|python-requests/|aiohttp/|HeadlessChrome/)",
 	ProgrammaticClientScoreBonus: 20,
 	JA4WatchHashes: []string{
@@ -79,7 +91,7 @@ var DefaultSignatures = []SignatureSpec{
 		Category:  "ai_offensive_harness",
 		Target:    "user_agent",
 		MatchType: "regex_ci",
-		Pattern:   "(?:artex[-_ ](?:pentest|auth[-_ ]pentest|selfupdate|recon|agent|enrich|judge[-_a-z0-9]{1,24})|antifox[-_ ]enrich|\\bscopeweaver\\b|spa[-_ ]api[-_ ]recon|verify[-_ ]911[-_ ]probe|\\bnorma/\\d+\\.|\\bartex/\\d+\\.|hexstrike-(?:http-framework|browseragent)/[0-9.]+|cyberstrikeai-webshell/[0-9.]+)",
+		Pattern:   "(?:artex[-_ ](?:pentest|auth[-_ ]pentest|assessment|selfupdate|recon|agent|enrich|judge[-_a-z0-9]{1,24})|antifox[-_ ]enrich|\\bscopeweaver\\b|spa[-_ ]api[-_ ]recon|verify[-_ ]911[-_ ]probe|\\bnorma/\\d+\\.|\\bartex/\\d+\\.|hexstrike-(?:http-framework|browseragent)/[0-9.]+|cyberstrikeai-webshell/[0-9.]+)",
 		Weight:    100,
 		Action:    "ban",
 		PositiveFixtures: []string{
@@ -87,6 +99,8 @@ var DefaultSignatures = []SignatureSpec{
 			"artex-enrich",
 			"artex-pentest/1.0",
 			"artex-auth-pentest",
+			"ARTEX-Assessment/1.0",
+			"ARTEX-Assessment/1.0 (engagement=FS-17)",
 			"artex-judge-main/1.0",
 			"antifox-enrich/1.0",
 			"Mozilla/5.0 (compatible; scopeweaver/1.0)",
